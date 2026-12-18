@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+  <!-- Find a browser that supports Custom Tabs (Android 11+ package visibility). -->
+  <queries>
+    <intent>
+      <action android:name="android.support.customtabs.action.CustomTabsService" />
+    </intent>
+    <intent>
+      <action android:name="android.intent.action.VIEW" />
+      <category android:name="android.intent.category.BROWSABLE" />
+      <data android:scheme="https" />
+    </intent>
+  </queries>
+
+  <application>
+    <!-- Opens the sign-in page in a Custom Tab and returns the redirect to the caller. Not exported:
+         only your app can start it. -->
+    <activity
+      android:name="ai.coswic.aipay.android.AIPayAuthorizationActivity"
+      android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode"
+      android:exported="false"
+      android:launchMode="singleTask"
+      android:theme="@style/AIPay.Translucent" />
+
+    <!-- Receives the redirect. Your app adds the intent filter for its redirect URI (see README). -->
+    <activity
+      android:name="ai.coswic.aipay.android.AIPayRedirectActivity"
+      android:exported="true"
+      android:theme="@style/AIPay.Translucent" />
+  </application>
+</manifest>

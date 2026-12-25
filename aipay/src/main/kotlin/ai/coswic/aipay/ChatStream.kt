@@ -106,7 +106,7 @@ class ChatStream internal constructor(
             // The receipt frame: settlement is committed, the outcome is known.
             sawReceipt = true
             val finishReason = json["choices"].arrayValue?.firstOrNull()["finish_reason"].stringValue
-            collector.emit(ChatStreamEvent.Receipt(ChatUsage.fromJson(usage), AIPayReceipt.fromJson(aipay), finishReason))
+            collector.emit(ChatStreamEvent.Receipt(ChatUsage.fromJson(usage, json["created"].longValue), AIPayReceipt.fromJson(aipay), finishReason))
             continue
           }
           for (event in chunkEvents(ChatChunk.fromJson(json))) collector.emit(event)
@@ -150,6 +150,7 @@ class ChatStream internal constructor(
     val details = delta.reasoningDetails?.takeIf { it.isNotEmpty() }
     if (reasoning != null || details != null) events.add(ChatStreamEvent.Reasoning(reasoning, details, chunk))
     delta.audio?.let { events.add(ChatStreamEvent.Audio(it, chunk)) }
+    delta.annotations?.takeIf { it.isNotEmpty() }?.let { events.add(ChatStreamEvent.Annotations(it, chunk)) }
     delta.toolCalls?.takeIf { it.isNotEmpty() }?.let { events.add(ChatStreamEvent.ToolCalls(it, chunk)) }
     delta.refusal?.takeIf { it.isNotEmpty() }?.let { events.add(ChatStreamEvent.Refusal(it, chunk)) }
     delta.content?.takeIf { it.isNotEmpty() }?.let { events.add(ChatStreamEvent.Delta(it, chunk)) }

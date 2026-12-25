@@ -91,6 +91,7 @@ class OkHttpTransportTest {
         exchange.sendResponseHeaders(500, text.size.toLong())
         exchange.responseBody.write(text)
       }
+      "/v1/audio/transcriptions" -> exchange.sendResponseHeaders(408, -1)
       "/redirect" -> {
         exchange.responseHeaders.add("Location", "$base/echo")
         exchange.sendResponseHeaders(307, -1)
@@ -160,6 +161,16 @@ class OkHttpTransportTest {
     assertEquals("Bearer token-1", recorded.headers["authorization"])
     assertEquals("key-1", recorded.headers["idempotency-key"])
     assertTrue(body.contentEquals(recorded.body))
+  }
+
+  @Test
+  fun paidPostIsNotRepeatedOnTimeout() = blocking {
+    val response = transport.send(
+      AIPayHttpRequest("POST", "$base/v1/audio/transcriptions", mapOf("Idempotency-Key" to "id"), "{}".toByteArray()),
+    )
+    assertEquals(408, response.status)
+    response.close()
+    assertEquals(listOf("/v1/audio/transcriptions"), received.map { it.path })
   }
 
   @Test

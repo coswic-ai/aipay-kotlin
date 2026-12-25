@@ -48,6 +48,11 @@ data class AIPayReceipt(
   val componentShortfall: ComponentShortfall?,
   val raw: JsonElement,
 ) {
+  val ignoredParameters: List<String>? get() = raw["ignored_parameters"].arrayValue?.mapNotNull { it.stringValue }
+  /** Selected threshold, zero for base rates and null when no tier applies. */
+  val priceTierAfterPromptTokens: Int? get() = raw["price_tier_after_prompt_tokens"].intValue
+  val appliedMaxOutputTokens: Int? get() = raw["applied_max_output_tokens"].intValue
+
   data class Breakdown(val providerCostUUsd: String?, val platformFeeUUsd: String?, val appMarginUUsd: String?)
 
   data class Computed(

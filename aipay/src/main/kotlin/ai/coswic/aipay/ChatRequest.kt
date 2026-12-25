@@ -8,16 +8,105 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
+/** Appends one search tool. Check webSearchEngines before choosing Exa. Send only one domain list, including aliases. */
+data class WebSearchOptions(
+  val engine: String? = null,
+  val mode: String? = null,
+  val maxUses: Int? = null,
+  val maxResults: Int? = null,
+  val maxTotalResults: Int? = null,
+  val allowedDomains: List<String>? = null,
+  val excludedDomains: List<String>? = null,
+  val maxCharacters: Int? = null,
+  val searchContextSize: String? = null,
+  val includeDomains: List<String>? = null,
+  val excludeDomains: List<String>? = null,
+) {
+  // Keep both full and default-argument descriptors for clients built with the 0.3–0.5 API.
+  @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+  constructor(
+    engine: String? = null,
+    mode: String? = null,
+    maxUses: Int? = null,
+    maxResults: Int? = null,
+    maxTotalResults: Int? = null,
+    allowedDomains: List<String>? = null,
+    excludedDomains: List<String>? = null,
+  ) : this(
+    engine, mode, maxUses, maxResults, maxTotalResults, allowedDomains, excludedDomains,
+    null, null,
+  )
+
+  @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+  fun copy(
+    engine: String? = this.engine,
+    mode: String? = this.mode,
+    maxUses: Int? = this.maxUses,
+    maxResults: Int? = this.maxResults,
+    maxTotalResults: Int? = this.maxTotalResults,
+    allowedDomains: List<String>? = this.allowedDomains,
+    excludedDomains: List<String>? = this.excludedDomains,
+  ): WebSearchOptions = WebSearchOptions(
+    engine, mode, maxUses, maxResults, maxTotalResults, allowedDomains, excludedDomains,
+    maxCharacters, searchContextSize, includeDomains, excludeDomains,
+  )
+
+  internal fun toJson(): JsonObject =
+    buildJsonObject {
+      put("type", "web_search")
+      put("parameters", buildJsonObject {
+        engine?.let { put("engine", it) }
+        mode?.let { put("mode", it) }
+        maxUses?.let { put("max_uses", it) }
+        maxResults?.let { put("max_results", it) }
+        maxTotalResults?.let { put("max_total_results", it) }
+        allowedDomains?.let { put("allowed_domains", JsonArray(it.map(::JsonPrimitive))) }
+        excludedDomains?.let { put("excluded_domains", JsonArray(it.map(::JsonPrimitive))) }
+        maxCharacters?.let { put("max_characters", it) }
+        searchContextSize?.let { put("search_context_size", it) }
+        includeDomains?.let { put("include_domains", JsonArray(it.map(::JsonPrimitive))) }
+        excludeDomains?.let { put("exclude_domains", JsonArray(it.map(::JsonPrimitive))) }
+      })
+    }
+}
+
+/** Legacy plugin. Use one search form at a time. */
+data class WebSearchPlugin(
+  val engine: String? = null,
+  val mode: String? = null,
+  val maxUses: Int? = null,
+  val maxResults: Int? = null,
+  val includeDomains: List<String>? = null,
+  val excludeDomains: List<String>? = null,
+) {
+  internal fun toJson(): JsonObject =
+    buildJsonObject {
+      put("id", "web")
+      engine?.let { put("engine", it) }
+      mode?.let { put("mode", it) }
+      maxUses?.let { put("max_uses", it) }
+      maxResults?.let { put("max_results", it) }
+      includeDomains?.let { put("include_domains", JsonArray(it.map(::JsonPrimitive))) }
+      excludeDomains?.let { put("exclude_domains", JsonArray(it.map(::JsonPrimitive))) }
+    }
+}
+
 /** Who wrote a message. */
 enum class ChatRole(val wire: String) {
   SYSTEM("system"),
   USER("user"),
   ASSISTANT("assistant"),
   TOOL("tool"),
+  DEVELOPER("developer"),
 }
 
 /** One part of a multi-part user message. Send only the kinds the model's `capabilities.inputs` lists. */
 sealed class ChatContentPart {
+  /** One ephemeral cache breakpoint on a part. Use a published cacheControlTtls value (default 5m). */
+  data class Cached(val part: ChatContentPart, val ttl: String? = null) : ChatContentPart() {
+    init { require(part !is Cached) { "Only one cache breakpoint per content part" } }
+  }
+
   data class Text(val text: String) : ChatContentPart()
 
   /**
@@ -42,8 +131,20 @@ sealed class ChatContentPart {
     override fun toString(): String = "File(filename=$filename, ${fileData.length} characters)"
   }
 
+  /** Inline MP4 on models that list video_input. */
+  data class VideoUrl(val url: String) : ChatContentPart() {
+    override fun toString(): String = "VideoUrl(${url.length} characters)"
+  }
+
   internal fun toJson(): JsonObject =
     when (this) {
+      is Cached -> buildJsonObject {
+        for ((key, value) in part.toJson()) put(key, value)
+        put("cache_control", buildJsonObject {
+          put("type", "ephemeral")
+          ttl?.let { put("ttl", it) }
+        })
+      }
       is Text -> buildJsonObject {
         put("type", "text")
         put("text", text)
@@ -57,6 +158,10 @@ sealed class ChatContentPart {
             detail?.let { put("detail", it) }
           },
         )
+      }
+      is VideoUrl -> buildJsonObject {
+        put("type", "video_url")
+        put("video_url", buildJsonObject { put("url", url) })
       }
       is InputAudio -> buildJsonObject {
         put("type", "input_audio")
@@ -244,6 +349,9 @@ data class ChatMessage(
   /** Alias of [reasoning] in assistant history. Send only one of the two. */
   val reasoningContent: String? = null,
   val reasoningDetails: List<ChatReasoningDetail>? = null,
+  val annotations: List<ChatCitation>? = null,
+  val name: String? = null,
+  val refusal: String? = null,
 ) {
   sealed class Content {
     data class Text(val text: String) : Content()
@@ -256,6 +364,8 @@ data class ChatMessage(
 
   internal fun toJson(): JsonObject = buildJsonObject {
     put("role", role.wire)
+    name?.let { put("name", it) }
+    refusal?.let { put("refusal", it) }
     when (val content = content) {
       is Content.Text -> put("content", content.text)
       is Content.Parts -> put("content", JsonArray(content.parts.map { it.toJson() }))
@@ -267,9 +377,26 @@ data class ChatMessage(
     reasoning?.let { put("reasoning", it) }
     reasoningContent?.let { put("reasoning_content", it) }
     reasoningDetails?.let { details -> put("reasoning_details", JsonArray(details.map { it.raw })) }
+    annotations?.let { items ->
+      put("annotations", JsonArray(items.map { item ->
+        buildJsonObject {
+          put("type", "url_citation")
+          put("url_citation", buildJsonObject {
+            put("url", item.url)
+            item.title?.let { put("title", it) }
+            item.content?.let { put("content", it) }
+            item.startIndex?.let { put("start_index", it) }
+            item.endIndex?.let { put("end_index", it) }
+          })
+        }
+      }))
+    }
   }
 
   companion object {
+    fun developer(text: String, name: String? = null): ChatMessage =
+      ChatMessage(ChatRole.DEVELOPER, Content.Text(text), name = name)
+
     fun system(text: String): ChatMessage = ChatMessage(ChatRole.SYSTEM, Content.Text(text))
 
     fun user(text: String): ChatMessage = ChatMessage(ChatRole.USER, Content.Text(text))
@@ -284,7 +411,7 @@ data class ChatMessage(
 
     /**
      * The assistant's reply as history for the next turn: its content (left out when it had none), tool
-     * calls and reasoning, unchanged.
+     * calls, citations, refusal and reasoning, unchanged.
      */
     fun assistantReply(message: ChatResponseMessage): ChatMessage =
       ChatMessage(
@@ -293,17 +420,86 @@ data class ChatMessage(
         toolCalls = message.toolCalls,
         reasoning = message.reasoning,
         reasoningDetails = message.reasoningDetails,
+        annotations = message.annotations,
+        refusal = message.refusal,
       )
   }
+}
+
+/** Choose whether the model must support every requested control. */
+data class ProviderOptions(
+  val requireParameters: Boolean? = null,
+  val zdr: Boolean? = null,
+  val dataCollection: String? = null,
+) {
+  init {
+    require(zdr == null || zdr)
+    require(dataCollection == null || dataCollection == "deny")
+  }
+  internal fun toJson(): JsonObject = buildJsonObject {
+    requireParameters?.let { put("require_parameters", it) }
+    zdr?.let { put("zdr", it) }
+    dataCollection?.let { put("data_collection", it) }
+  }
+}
+
+/** Restrictions available on Messages, embeddings, images and transcription. */
+enum class ProviderPrivacy {
+  ZERO_DATA_RETENTION,
+  DENY_COLLECTION,
+  ZERO_DATA_RETENTION_AND_DENY_COLLECTION;
+
+  internal fun toJson(): JsonObject = buildJsonObject {
+    if (this@ProviderPrivacy != DENY_COLLECTION) put("zdr", true)
+    if (this@ProviderPrivacy != ZERO_DATA_RETENTION) put("data_collection", "deny")
+  }
+}
+
+class PredictionOptions private constructor(private val content: JsonElement) {
+  constructor(text: String) : this(JsonPrimitive(text))
+  constructor(texts: List<String>) : this(JsonArray(texts.map { text ->
+    buildJsonObject {
+      put("type", "text")
+      put("text", text)
+    }
+  }))
+  internal fun toJson(): JsonObject = buildJsonObject {
+    put("type", "content")
+    put("content", content)
+  }
+}
+
+/** Choose an effort or a token budget. Excluding reasoning hides it without changing the charge. */
+data class ReasoningOptions(
+  val effort: String? = null,
+  val maxTokens: Int? = null,
+  val exclude: Boolean? = null,
+  val enabled: Boolean? = null,
+  val summary: String? = null,
+) {
+  internal fun toJson() = buildJsonObject {
+    effort?.let { put("effort", it) }
+    maxTokens?.let { put("max_tokens", it) }
+    exclude?.let { put("exclude", it) }
+    enabled?.let { put("enabled", it) }
+    summary?.let { put("summary", it) }
+  }
+}
+
+data class StreamOptions(val includeUsage: Boolean? = null) {
+  internal fun toJson() = buildJsonObject { includeUsage?.let { put("include_usage", it) } }
+}
+
+data class UsageOptions(val include: Boolean? = null) {
+  internal fun toJson() = buildJsonObject { include?.let { put("include", it) } }
 }
 
 /**
  * A chat request: the OpenAI-compatible fields AI Pay accepts.
  *
- * Every field you set is sent verbatim and the server validates it; nothing you did not set is sent.
- * Sampling parameters, `tools`, `responseFormat`, `logprobs` and `modalities` are each admitted only on
- * models that support them (400 `model_parameter_unsupported` / `modality_unsupported` otherwise, before any
- * hold). Pick models from `models.list()` (`aipay.capabilities`) rather than hard-coding.
+ * The SDK forwards the fields you set. Unsupported optional controls appear in
+ * `ignoredParameters` on the receipt. Set `provider.requireParameters` to require support.
+ * Tools, response formats and modalities still require support. Check `models.list()`.
  */
 data class ChatParams(
   /** The exact id from `models.list()` (sent unchanged). */
@@ -339,6 +535,26 @@ data class ChatParams(
   val idempotencyKey: String? = null,
   /** Overrides the generated Replay-Key; keep it as a pair with [idempotencyKey]. */
   val replayKey: String? = null,
+  val maxCompletionTokens: Int? = null,
+  val n: Int? = null,
+  val streamOptions: StreamOptions? = null,
+  val usage: UsageOptions? = null,
+  val reasoning: ReasoningOptions? = null,
+  val reasoningEffort: String? = null,
+  val includeReasoning: Boolean? = null,
+  val webSearch: WebSearchOptions? = null,
+  val plugins: List<WebSearchPlugin>? = null,
+  val verbosity: String? = null,
+  val provider: ProviderOptions? = null,
+  val metadata: Map<String, String>? = null,
+  val user: String? = null,
+  val store: Boolean? = null,
+  val promptCacheKey: String? = null,
+  val sessionId: String? = null,
+  val trace: JsonObject? = null,
+  val safetyIdentifier: String? = null,
+  val prediction: PredictionOptions? = null,
+  val serviceTier: String? = null,
 ) {
   // The Replay-Key decrypts the stored response: never print it.
   override fun toString(): String =
@@ -351,11 +567,29 @@ data class ChatParams(
 }
 
 /** The JSON body of POST /v1/chat/completions. */
-internal fun chatRequestBody(params: ChatParams, maxTokens: Int?, stream: Boolean): ByteArray {
+internal fun chatRequestBody(params: ChatParams, stream: Boolean): ByteArray {
   val body = buildJsonObject {
     put("model", params.model)
     put("messages", JsonArray(params.messages.map { it.toJson() }))
-    maxTokens?.let { put("max_tokens", it) }
+    params.maxTokens?.let { put("max_tokens", it) }
+    params.maxCompletionTokens?.let { put("max_completion_tokens", it) }
+    params.n?.let { put("n", it) }
+    params.streamOptions?.let { put("stream_options", it.toJson()) }
+    params.usage?.let { put("usage", it.toJson()) }
+    params.reasoning?.let { put("reasoning", it.toJson()) }
+    params.reasoningEffort?.let { put("reasoning_effort", it) }
+    params.verbosity?.let { put("verbosity", it) }
+    params.provider?.let { put("provider", it.toJson()) }
+    params.metadata?.let { put("metadata", JsonObject(it.mapValues { (_, v) -> JsonPrimitive(v) })) }
+    params.user?.let { put("user", it) }
+    params.store?.let { put("store", it) }
+    params.promptCacheKey?.let { put("prompt_cache_key", it) }
+    params.sessionId?.let { put("session_id", it) }
+    params.trace?.let { put("trace", it) }
+    params.safetyIdentifier?.let { put("safety_identifier", it) }
+    params.prediction?.let { put("prediction", it.toJson()) }
+    params.serviceTier?.let { put("service_tier", it) }
+    params.includeReasoning?.let { put("include_reasoning", it) }
     params.temperature?.let { put("temperature", it) }
     params.topP?.let { put("top_p", it) }
     params.topK?.let { put("top_k", it) }
@@ -369,7 +603,11 @@ internal fun chatRequestBody(params: ChatParams, maxTokens: Int?, stream: Boolea
     params.logitBias?.let { bias -> put("logit_bias", JsonObject(bias.mapValues { JsonPrimitive(it.value) })) }
     params.responseFormat?.let { put("response_format", it.toJson()) }
     params.structuredOutputs?.let { put("structured_outputs", it) }
-    params.tools?.let { tools -> put("tools", JsonArray(tools.map { it.toJson() })) }
+    if (params.tools != null || params.webSearch != null) {
+      val tools = params.tools.orEmpty().map { it.toJson() } + listOfNotNull(params.webSearch?.toJson())
+      put("tools", JsonArray(tools))
+    }
+    params.plugins?.let { plugins -> put("plugins", JsonArray(plugins.map { it.toJson() })) }
     params.toolChoice?.let { put("tool_choice", it.toJson()) }
     params.parallelToolCalls?.let { put("parallel_tool_calls", it) }
     params.logprobs?.let { put("logprobs", it) }

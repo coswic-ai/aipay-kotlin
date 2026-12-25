@@ -9,15 +9,22 @@ data class ChatUsage(
   val completionTokens: Int,
   val totalTokens: Int,
   val raw: JsonElement,
+  val created: Long? = null,
 ) {
+  val cachedTokens: Long? get() = raw["prompt_tokens_details"]["cached_tokens"].longValue
+  val cacheWriteTokens: Long? get() = raw["prompt_tokens_details"]["cache_write_tokens"].longValue
+  val reasoningTokens: Long? get() = raw["completion_tokens_details"]["reasoning_tokens"].longValue
+  val webSearchRequests: Long? get() = raw["server_tool_use_details"]["web_search_requests"].longValue
+
   internal companion object {
-    fun fromJson(json: JsonElement?): ChatUsage {
+    fun fromJson(json: JsonElement?, created: Long? = null): ChatUsage {
       val value = json ?: JsonObject(emptyMap())
       return ChatUsage(
         value["prompt_tokens"].intValue ?: 0,
         value["completion_tokens"].intValue ?: 0,
         value["total_tokens"].intValue ?: 0,
         value,
+        created,
       )
     }
   }
@@ -65,6 +72,24 @@ data class ChatLogprobs(val content: List<ChatTokenLogprob>?, val refusal: List<
 /** Spoken output of a non-streaming reply (base64 audio and its transcript). */
 data class ChatAudioReplay(val data: String, val transcript: String)
 
+/** Treat these URLs as untrusted model output. */
+data class ChatCitation(
+  val url: String,
+  val title: String?,
+  val content: String?,
+  val startIndex: Int?,
+  val endIndex: Int?,
+) {
+  internal companion object {
+    fun fromJson(json: JsonElement): ChatCitation? {
+      if (json["type"].stringValue != "url_citation") return null
+      val value = json["url_citation"]
+      return ChatCitation(value["url"].stringValue ?: return null, value["title"].stringValue,
+        value["content"].stringValue, value["start_index"].intValue, value["end_index"].intValue)
+    }
+  }
+}
+
 /** The assistant's message in a non-streaming reply. */
 data class ChatResponseMessage(
   val role: String,
@@ -76,6 +101,8 @@ data class ChatResponseMessage(
   val audio: ChatAudioReplay?,
   val raw: JsonElement,
 ) {
+  val annotations: List<ChatCitation>? get() = raw["annotations"].arrayValue?.mapNotNull(ChatCitation::fromJson)
+
   internal companion object {
     fun fromJson(json: JsonElement?): ChatResponseMessage {
       val value = json ?: JsonObject(emptyMap())
@@ -104,6 +131,8 @@ data class ChatCompletion(
   val aipay: AIPayReceipt,
   val raw: JsonElement,
 ) {
+  val created: Long? get() = raw["created"].longValue
+
   data class Choice(
     val index: Int,
     val message: ChatResponseMessage,
@@ -130,7 +159,7 @@ data class ChatCompletion(
         objectType = json["object"].stringValue ?: "",
         model = json["model"].stringValue ?: "",
         choices = choices,
-        usage = ChatUsage.fromJson(json["usage"]),
+        usage = ChatUsage.fromJson(json["usage"], json["created"].longValue),
         aipay = AIPayReceipt.fromJson(receipt),
         raw = json,
       )
@@ -158,6 +187,8 @@ data class ChatChunk(
   val choices: List<Choice>,
   val raw: JsonElement,
 ) {
+  val created: Long? get() = raw["created"].longValue
+
   data class Delta(
     val role: String?,
     val content: String?,
@@ -166,6 +197,7 @@ data class ChatChunk(
     val refusal: String?,
     val reasoning: String?,
     val reasoningDetails: List<ChatReasoningDetail>?,
+    val annotations: List<ChatCitation>? = null,
   )
 
   data class Choice(val index: Int, val delta: Delta, val logprobs: ChatLogprobs?, val finishReason: String?)
@@ -189,6 +221,7 @@ data class ChatChunk(
                 role = delta["role"].stringValue,
                 content = delta["content"].stringValue,
                 audio = audio,
+                annotations = delta["annotations"].arrayValue?.mapNotNull(ChatCitation::fromJson),
                 toolCalls =
                   delta["tool_calls"].arrayValue?.mapIndexed { position, call ->
                     ChatToolCallDelta(
@@ -228,6 +261,8 @@ sealed class ChatStreamEvent {
   data class Delta(val text: String, val chunk: ChatChunk) : ChatStreamEvent()
 
   data class Audio(val audio: ChatAudioDelta, val chunk: ChatChunk) : ChatStreamEvent()
+
+  data class Annotations(val annotations: List<ChatCitation>, val chunk: ChatChunk) : ChatStreamEvent()
 
   data class ToolCalls(val toolCalls: List<ChatToolCallDelta>, val chunk: ChatChunk) : ChatStreamEvent()
 

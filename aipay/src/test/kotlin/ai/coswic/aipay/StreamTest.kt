@@ -93,6 +93,23 @@ class StreamTest {
   }
 
   @Test
+  fun retainsActualLimitsAfterQuoteAndStreamLoss() = blocking {
+    val transport = MockTransport { _, index ->
+      if (index == 0) errorResponse(422, "budget_exceeded",
+        details = """{"max_affordable_output_tokens":37}""")
+      else sseResponse(listOf(sseBody("[DONE]")))
+    }
+    val response = makeClient(transport).chat.completions.stream(basicParams.copy(maxCompletionTokens = 8000))
+    val (_, error) = collectAll(response)
+    val keys = requireNotNull(requestKeysOf(requireNotNull(error)))
+    assertEquals(transport.requests[1].header("Idempotency-Key"), keys.idempotencyKey)
+    assertTrue(keys.idempotencyKey != transport.requests[0].header("Idempotency-Key"))
+    assertEquals(SentOutputLimits(null, 37), keys.sentOutputLimits)
+    assertEquals(response.requestKeys.sentOutputLimits, keys.sentOutputLimits)
+    assertEquals(37, transport.requests[1].json["max_completion_tokens"].intValue)
+  }
+
+  @Test
   fun doneWithoutReceiptIsTruncated() = blocking {
     val (stream, _) = stream { sseResponse(listOf(sseBody(chunkFrame("""{"content":"partial"}"""), "[DONE]"))) }
     val (events, error) = collectAll(stream)
@@ -100,6 +117,7 @@ class StreamTest {
     val truncated = assertIs<StreamTruncatedError>(error)
     assertEquals(stream.requestKeys, truncated.requestKeys)
     assertEquals(stream.requestKeys, requestKeysOf(truncated))
+    assertEquals(SentOutputLimits(null, null), truncated.requestKeys.sentOutputLimits)
     assertNull(truncated.cause)
   }
 

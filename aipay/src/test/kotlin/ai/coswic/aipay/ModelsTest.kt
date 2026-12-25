@@ -10,10 +10,18 @@ import kotlin.test.assertTrue
 class ModelsTest {
   @Test
   fun listsTheCatalogWithoutTheUsersToken() = blocking {
-    val transport = MockTransport.of({ jsonResponse(200, MODELS_JSON) })
+    val quoted = MODELS_JSON.replace(
+      """"hard_max_output_tokens":4096""",
+      """"hard_max_output_tokens":4096,"extra_output_tokens_reserved":8192,"image_input":{"input_tokens_reserved":100000,"maximum_images":8,"maximum_decoded_bytes_per_image":5242880,"reservation":"content_estimate","meter":"prompt_tokens","max_input_tokens_reserved":100000,"estimate":{"small_max_side_pixels":64,"small_image_tokens":175,"tile_side_pixels":2048,"tokens_per_tile":4262,"initial_multiplier":2}}""",
+    )
+    val transport = MockTransport.of({ jsonResponse(200, quoted) })
     val models = makeClient(transport).models.list()
     assertEquals(listOf("fake/fake-mini", "fake/embed"), models.map { it.id })
     val chat = models[0]
+    assertEquals("2027-01-14", chat.expirationDate)
+    assertEquals("2027-01-13T00:00:00.000Z", chat.stopSellingAt)
+    assertNull(models[1].expirationDate)
+    assertNull(models[1].stopSellingAt)
     assertTrue(chat.isChat)
     assertTrue(chat.isAvailable)
     assertEquals("fake", chat.ownedBy)
@@ -22,6 +30,18 @@ class ModelsTest {
     assertEquals(1200, chat.pricing.markupBps)
     assertEquals(1024, chat.defaultMaxOutputTokens)
     assertEquals(4096, chat.hardMaxOutputTokens)
+    assertEquals(8192, chat.extraOutputTokensReserved)
+    assertEquals(100000, chat.imageInputReservationLimit)
+    assertEquals(175, chat.imageInputEstimate?.smallImageTokens)
+    assertEquals(4262, chat.imageInputEstimate?.tokensPerTile)
+    assertEquals(2, chat.imageInputEstimate?.initialMultiplier)
+    assertNull(models[1].imageInputEstimate)
+    assertEquals(true, chat.capabilities?.supportsMessages)
+    assertEquals(listOf("auto", "function"), chat.capabilities?.toolChoiceModes)
+    assertEquals(listOf("auto", "tool"), chat.capabilities?.messagesToolChoiceModes)
+    assertEquals(null, models[1].capabilities?.toolChoiceModes)
+    assertEquals(null, models[1].capabilities?.messagesToolChoiceModes)
+    assertEquals(false, models[1].capabilities?.supportsMessages == true)
     assertEquals(true, chat.capabilities?.parameters?.tools)
     assertEquals(false, chat.capabilities?.parameters?.parallelToolCalls)
     assertEquals(listOf("text", "image"), chat.inputModalities)

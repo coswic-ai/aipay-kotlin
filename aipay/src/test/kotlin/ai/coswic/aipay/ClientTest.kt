@@ -174,6 +174,7 @@ class ClientTest {
                 ChatContentPart.Text("What is in this picture?"),
                 ChatContentPart.ImageUrl("data:image/png;base64,AAAA", detail = "low"),
                 ChatContentPart.InputAudio("UklGRg==", "wav"),
+                ChatContentPart.VideoUrl("data:video/mp4;base64,AAAAEGZ0eXBpc29tAAAAAA=="),
                 ChatContentPart.File("data:application/pdf;base64,JVBERi0=", filename = "a.pdf"),
               ),
             ),
@@ -190,6 +191,7 @@ class ClientTest {
           {"type":"text","text":"What is in this picture?"},
           {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA","detail":"low"}},
           {"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}},
+          {"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAAEGZ0eXBpc29tAAAAAA=="}},
           {"type":"file","file":{"filename":"a.pdf","file_data":"data:application/pdf;base64,JVBERi0="}}
         ]""",
       ),
@@ -530,6 +532,91 @@ class ClientTest {
         else -> errorResponse(422, "budget_exceeded", details = details)
       }
     }
+
+  @Test
+  fun serverTokenQuoteKeepsOptionsWithoutPriceLookup() = blocking {
+    val transport = MockTransport { request, _ ->
+      if (request.json["max_completion_tokens"].intValue == 37) jsonResponse(200, COMPLETION_JSON)
+      else errorResponse(422, "budget_exceeded",
+        details = """{"max_affordable_uusd":"4500","max_affordable_output_tokens":37}""")
+    }
+    val params = basicParams.copy(
+      maxCompletionTokens = 8000, provider = ProviderOptions(requireParameters = false, zdr = true, dataCollection = "deny"),
+      verbosity = "low", user = "unit", metadata = mapOf("sample" to "one"), store = false,
+      promptCacheKey = "bucket", sessionId = "session", trace = buildJsonObject { put("example", true) },
+      safetyIdentifier = "opaque", prediction = PredictionOptions("draft"), serviceTier = "default",
+    )
+    makeClient(transport).chat.completions.create(params)
+    val chats = transport.requests("/v1/chat/completions")
+    assertEquals(2, chats.size)
+    assertTrue(transport.requests("/v1/models").isEmpty())
+    val body = chats.last().json
+    assertEquals(37, body["max_completion_tokens"].intValue)
+    assertNull(body["max_tokens"])
+    assertEquals(false, body["provider"]["require_parameters"].boolValue)
+    assertEquals(true, body["provider"]["zdr"].boolValue)
+    assertEquals("deny", body["provider"]["data_collection"].stringValue)
+    assertEquals("low", body["verbosity"].stringValue)
+    assertEquals("one", body["metadata"]["sample"].stringValue)
+    assertEquals(false, body["store"].boolValue)
+    assertEquals("unit", body["user"].stringValue)
+    assertEquals("bucket", body["prompt_cache_key"].stringValue)
+    assertEquals("session", body["session_id"].stringValue)
+    assertEquals(true, body["trace"]["example"].boolValue)
+    assertEquals("opaque", body["safety_identifier"].stringValue)
+    assertEquals("draft", body["prediction"]["content"].stringValue)
+    assertEquals("default", body["service_tier"].stringValue)
+    assertNotEquals(chats.first().header("Idempotency-Key"), chats.last().header("Idempotency-Key"))
+  }
+
+  @Test
+  fun wholePromptPricesRequireServerQuote() = blocking {
+    val prices = """"input_price_tiers":[{"after_prompt_tokens":32000,"reference_prices_per_million_uusd":{"in_tok":"2500000","out_tok":"15000000"},"retail_prices_per_million_uusd":{"in_tok":"2800000","out_tok":"16800000"}}],"prices_per_million_uusd":"""
+    val catalog = MODELS_JSON.replace("\"prices_per_million_uusd\":", prices)
+    val transport = budgetTransport("""{"max_affordable_uusd":"4500"}""", catalog = catalog)
+    val client = makeClient(transport)
+    val tier = client.models.list().first().pricing.inputPriceTiers.single()
+    assertEquals(32000, tier.afterPromptTokens)
+    assertEquals("15000000", tier.referencePricesPerMillionUUsd["out_tok"])
+    assertEquals("16800000", tier.retailPricesPerMillionUUsd["out_tok"])
+    assertEquals(32000, AIPayReceipt.fromJson(json("""{"price_tier_after_prompt_tokens":32000}""")).priceTierAfterPromptTokens)
+    assertEquals(0, AIPayReceipt.fromJson(json("""{"price_tier_after_prompt_tokens":0}""")).priceTierAfterPromptTokens)
+    assertEquals(null, AIPayReceipt.fromJson(json("{}")).priceTierAfterPromptTokens)
+    assertIs<BudgetExceededError>(thrown { client.chat.completions.create(basicParams.copy(maxTokens = 8000)) })
+    assertEquals(1, transport.requests("/v1/chat/completions").size)
+  }
+
+  @Test
+  fun fullInputReserveKeepsTheOriginalRequest() = blocking {
+    for (details in listOf(
+      """{"reason":"full_input_reserve","max_affordable_uusd":"4500"}""",
+      """{"reason":"full_input_reserve","max_affordable_uusd":"4500","max_affordable_output_tokens":37}""",
+    )) {
+      val transport = budgetTransport(details)
+      val error = assertIs<BudgetExceededError>(thrown { makeClient(transport).chat.completions.create(basicParams) })
+      assertEquals("full_input_reserve", error.reason)
+      assertTrue(transport.requests("/v1/models").isEmpty())
+      assertEquals(1, transport.requests("/v1/chat/completions").size)
+    }
+  }
+
+  @Test
+  fun outOfRangeTokenQuoteStopsWithoutAnEstimate() = blocking {
+    val transport = budgetTransport("""{"max_affordable_output_tokens":5000000000,"max_affordable_uusd":"4500"}""")
+    val error = assertIs<BudgetExceededError>(thrown { makeClient(transport).chat.completions.create(basicParams) })
+    assertEquals(null, error.maxAffordableOutputTokens)
+    assertTrue(transport.requests("/v1/models").isEmpty())
+    assertEquals(1, transport.requests("/v1/chat/completions").size)
+  }
+
+  @Test
+  fun zeroTokenQuoteStopsWithoutAnEstimate() = blocking {
+    val transport = budgetTransport("""{"max_affordable_output_tokens":0,"max_affordable_uusd":"4500"}""")
+    val error = assertIs<BudgetExceededError>(thrown { makeClient(transport).chat.completions.create(basicParams) })
+    assertEquals(0, error.maxAffordableOutputTokens)
+    assertTrue(transport.requests("/v1/models").isEmpty())
+    assertEquals(1, transport.requests("/v1/chat/completions").size)
+  }
 
   @Test
   fun budgetExceededShrinksMaxTokensAndRetriesOnceWithNewKeys() = blocking {

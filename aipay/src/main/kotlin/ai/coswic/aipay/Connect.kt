@@ -119,11 +119,11 @@ data class AIPayUserInfo(
    * Each app sees a different `sub` for the same person.
    */
   val sub: String,
-  /** Present only when the `email` scope was granted. */
+  /** Present only when the `email` scope was granted; accounts opened with a Coswic account have none. */
   val email: String?,
   /** Whether an external identity provider (such as Google sign-in) ever verified the email. */
   val emailVerified: Boolean,
-  /** Present only when the `profile` scope was granted. */
+  /** Present only when the `profile` scope was granted; accounts opened with a Coswic account have none. */
   val name: String?,
 )
 

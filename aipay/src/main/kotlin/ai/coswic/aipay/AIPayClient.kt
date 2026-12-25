@@ -6,6 +6,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonObject
 import java.math.BigInteger
 import kotlin.random.Random
 
@@ -41,18 +42,19 @@ internal class AIPayEnvironment(
  * - `chat.completions.create` / `stream`: an Idempotency-Key (UUID) is generated for every request, and a
  *   Replay-Key when `autoReplayKey` is on. Every error a request ends with keeps that pair
  *   ([requestKeysOf]): resend the same payload with it to learn the outcome of a lost response.
- * - Automatic retries, with the same keys and exponential backoff that honors `Retry-After`: only
+ * - Automatic chat retries, with the same keys and exponential backoff that honors `Retry-After`: only
  *   [ProviderError] with `retryable == true`, [RateLimitedError], and a request that got no response. A
  *   same-key POST is not read-only. Unknown-outcome errors, error frames inside a stream and failures while
  *   reading a response body are never retried automatically, nor is anything after cancellation.
- * - A 401 makes the token provider renew the token once and the same request is sent again (same keys):
+ * - A chat 401 makes the token provider renew the token once and the same request is sent again (same keys):
  *   nothing ran on a 401.
- * - 422 `budget_exceeded`: by default `maxTokens` is shrunk from `max_affordable_uusd` and the request is
+ * - Chat 422 `budget_exceeded`: by default `maxTokens` is shrunk to the server-priced output ceiling and the request is
  *   sent once more with new keys (a 422 ran nothing and took no key; the payload changed).
  *
  * Cancelling the calling coroutine cancels the request; the request may still have run. To be able to
  * recover a request you might cancel, set its keys yourself ([ChatParams.withNewKeys]) and keep them.
  *
+ * Media calls send one POST. A 401 is returned to the caller without automatic renewal or retry.
  * Tokens and the Replay-Key travel only in headers; the SDK logs nothing.
  */
 class AIPayClient internal constructor(
@@ -92,7 +94,7 @@ class AIPayClient internal constructor(
      * derivation.
      */
     val autoReplayKey: Boolean = false,
-    /** On 422, shrink `maxTokens` from `max_affordable_uusd` and retry once with new keys (default true). */
+    /** On 422, shrink `maxTokens` to the server-priced output ceiling and retry once with new keys (default true). */
     val shrinkOnBudgetExceeded: Boolean = true,
   )
 
@@ -100,6 +102,11 @@ class AIPayClient internal constructor(
 
   val chat: Chat = Chat(ChatCompletions(core))
   val models: Models = Models(core)
+  val audio = AIPayAudioClient(AIPayTranscriptionsClient(core))
+  val embeddings = AIPayEmbeddingsClient(core)
+  val images = AIPayImagesClient(core)
+  val messages = AIPayMessagesClient(core)
+  val responses = AIPayResponsesClient(core)
 
   class Chat internal constructor(val completions: ChatCompletions)
 
@@ -169,11 +176,122 @@ internal class ClientCore(
   private var cachedModels: List<ModelInfo>? = null
   private var cacheExpiresAt = Long.MIN_VALUE
 
+  /** One POST. Keep the keys on failure, including malformed responses after settlement. */
+  suspend fun <T> postMedia(
+    path: String, payload: JsonObject, idempotencyKey: String?, replayKey: String?,
+    limit: Int = 16_908_288, body: ByteArray = payload.toString().encodeToByteArray(),
+    decode: (JsonObject, AIPayReceipt, RequestKeys) -> T,
+  ): T {
+    val id = idempotencyKey ?: AIPayCrypto.randomUuid()
+    require(id.length in 1..200 && id.trim() == id && id.all { it.code in 32..126 })
+    if (replayKey != null) {
+      require(replayKey.length in 24..200 && replayKey.toSet().size >= 12 && replayKey.all { it.code in 33..126 })
+    }
+    val keys = RequestKeys(id, replayKey)
+    val response =
+      try {
+        val token = tokenProvider.accessToken()
+        currentCoroutineContext().ensureActive()
+        val headers = linkedMapOf(
+          "Authorization" to "Bearer $token",
+          "Content-Type" to "application/json",
+          "Idempotency-Key" to id,
+        )
+        if (replayKey != null) headers["Replay-Key"] = replayKey
+        transport.send(AIPayHttpRequest("POST", baseUrl + path, headers, body))
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        throw withRequestKeys(e, keys)
+      }
+    val json =
+      try {
+        parseJson(response.collectBody(limit).decodeToString(throwOnInvalidSequence = true))
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        if (response.status !in 200..299) throw errorFromEnvelope(response.status, null, keys)
+        throw AIPayTransportError(AIPayTransportError.Phase.RESPONSE, response.status, e, keys)
+      } finally {
+        response.close()
+      }
+    if (response.status !in 200..299) throw errorFromEnvelope(response.status, json, keys)
+    try {
+      check(json is JsonObject && json["model"] == payload["model"])
+      val receipt = AIPayReceipt.fromJson(checkNotNull(json["aipay"].objectValue))
+      check(receipt.currency == "USD" && isDigits(receipt.costUUsd.orEmpty()))
+      check(!receipt.usageEventId.isNullOrEmpty() && !receipt.requestId.isNullOrEmpty())
+      return decode(json, receipt, keys)
+    } catch (e: Exception) {
+      throw AIPayTransportError(AIPayTransportError.Phase.RESPONSE, response.status, e, keys)
+    }
+  }
+
+  /** One POST. Preserve the original request keys for caller-directed recovery. */
+  suspend fun sendMessages(params: MessagesParams, stream: Boolean): GenerationOutcome<MessagesResponse> =
+    sendGeneration(
+      GenerationEndpoint.MESSAGES, params.body(stream), params.model, stream,
+      params.idempotencyKey, params.replayKey, params.maxTokens, null, ::MessagesResponse,
+    )
+
+  suspend fun <T> sendGeneration(
+    endpoint: GenerationEndpoint, body: ByteArray, model: String, stream: Boolean,
+    idempotencyKey: String?, replayKey: String?, maxTokens: Int?, maxOutputTokens: Int?,
+    decode: (JsonObject, RequestKeys) -> T,
+  ): GenerationOutcome<T> {
+    val id = idempotencyKey ?: AIPayCrypto.randomUuid()
+    val replay = replayKey ?: if (options.autoReplayKey) generateReplayKey() else null
+    require(id.length in 1..200 && id.all { it.code in 33..126 })
+    if (replay != null) {
+      require(replay.length in 24..200 && replay.toSet().size >= 12 && replay.all { it.code in 33..126 })
+    }
+    val keys = RequestKeys(id, replay).withLimits(maxTokens, null, maxOutputTokens)
+    val response =
+      try {
+        val token = tokenProvider.accessToken()
+        currentCoroutineContext().ensureActive()
+        val headers = linkedMapOf(
+          "Authorization" to "Bearer $token",
+          "Content-Type" to "application/json",
+          "Idempotency-Key" to id,
+        )
+        if (endpoint == GenerationEndpoint.MESSAGES) headers["Anthropic-Version"] = "2023-06-01"
+        if (replay != null) headers["Replay-Key"] = replay
+        transport.send(AIPayHttpRequest("POST", baseUrl + endpoint.path, headers, body))
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        throw withRequestKeys(e, keys)
+      }
+    val ok = response.status in 200..299
+    val mime = response.header("content-type")?.substringBefore(';')?.trim()
+    if (ok && mime.equals("text/event-stream", ignoreCase = true)) {
+      return GenerationOutcome.Events(response, keys)
+    }
+    try {
+      val limit = if (ok) 16 * 1024 * 1024 else 2 * 1024 * 1024
+      val json = parseJson(response.collectBody(limit).decodeToString(throwOnInvalidSequence = true))
+      if (!ok) throw errorFromEnvelope(response.status, json, keys)
+      val raw = checkNotNull(json.objectValue)
+      check(raw["model"].stringValue == model && (!stream || raw["aipay"]["replayed"].boolValue == true))
+      return GenerationOutcome.Complete(decode(raw, keys))
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: AIPayApiError) {
+      throw e
+    } catch (e: Exception) {
+      if (!ok) throw errorFromEnvelope(response.status, null, keys)
+      throw AIPayTransportError(AIPayTransportError.Phase.RESPONSE, response.status, e, keys)
+    } finally {
+      response.close()
+    }
+  }
+
   suspend fun sendChat(params: ChatParams, stream: Boolean): ChatOutcome {
     val maxRetries = maxOf(0, options.maxRetries)
     var idempotencyKey = params.idempotencyKey ?: AIPayCrypto.randomUuid()
     var replayKey = params.replayKey ?: if (options.autoReplayKey) generateReplayKey() else null
-    var maxTokens = params.maxTokens
+    var requestParams = params
     var shrunk = false
     var renewed = false
     var retriesLeft = maxRetries
@@ -183,6 +301,7 @@ internal class ClientCore(
       // Cancelled (also while renewing or backing off): send nothing more.
       currentCoroutineContext().ensureActive()
       val keys = RequestKeys(idempotencyKey, replayKey)
+        .withLimits(requestParams.maxTokens, requestParams.maxCompletionTokens)
       val headers =
         linkedMapOf(
           "Authorization" to "Bearer $token",
@@ -190,7 +309,7 @@ internal class ClientCore(
           "Idempotency-Key" to idempotencyKey,
         )
       replayKey?.let { headers["Replay-Key"] = it }
-      val request = AIPayHttpRequest("POST", "$baseUrl/v1/chat/completions", headers, chatRequestBody(params, maxTokens, stream))
+      val request = AIPayHttpRequest("POST", "$baseUrl/v1/chat/completions", headers, chatRequestBody(requestParams, stream))
 
       val response =
         try {
@@ -271,16 +390,27 @@ internal class ClientCore(
         backoff(maxRetries - retriesLeft, RATE_LIMIT_BACKOFF_MILLIS, retryAfter)
         continue
       }
-      if (error is BudgetExceededError && options.shrinkOnBudgetExceeded && !shrunk) {
-        val maxAffordable = error.maxAffordableUUsd
-        val outPerMillion = if (maxAffordable != null && maxAffordable > 0) outputPricePerMillion(params.model) else null
-        // Affordable output tokens, keeping 5% for the input cost (the SDK cannot price the prompt).
-        val affordable =
-          if (maxAffordable != null && outPerMillion != null) mulDiv(maxAffordable, 95L * 1_000_000, outPerMillion, 100) else null
+      if (error is BudgetExceededError && error.reason != "full_input_reserve" &&
+        options.shrinkOnBudgetExceeded && !shrunk
+      ) {
+        val quoted = "max_affordable_output_tokens" in error.details
+        val affordable = if (quoted) {
+          error.maxAffordableOutputTokens?.toLong()
+        } else {
+          // Legacy gateways do not include a prompt-aware quote.
+          val currency = error.maxAffordableUUsd
+          val price = if (currency != null && currency > 0) outputPricePerMillion(params.model) else null
+          if (currency != null && price != null) mulDiv(currency, 95L * 1_000_000, price, 100) else null
+        }
         if (affordable != null) {
-          val current: Long? = maxTokens?.toLong() ?: defaultMaxTokens(params.model)
-          if (affordable >= 1 && (current == null || affordable < current)) {
-            maxTokens = minOf(affordable, Int.MAX_VALUE.toLong()).toInt()
+          val current = (params.maxTokens ?: params.maxCompletionTokens)?.toLong()
+            ?: (if (quoted) null else defaultMaxTokens(params.model))
+          if (affordable >= 1 && affordable > (params.reasoning?.maxTokens ?: 0) && (current == null || affordable < current)) {
+            val cap = minOf(affordable, Int.MAX_VALUE.toLong()).toInt()
+            requestParams = params.copy(
+              maxTokens = if (params.maxTokens != null || params.maxCompletionTokens == null) cap else null,
+              maxCompletionTokens = params.maxCompletionTokens?.let { cap },
+            )
             shrunk = true
             // 422 = never executed, nothing charged, key not taken; the payload changed, so it is a new
             // request with its own keys.
@@ -347,6 +477,8 @@ internal class ClientCore(
    */
   private suspend fun outputPricePerMillion(model: String): Long? {
     val row = modelRow(model) ?: return null
+    if (row.raw["aipay"]["input_price_tiers"] != null ||
+      row.raw["aipay"]["extra_output_tokens_reserved"] != null) return null
     val text = row.pricing.pricesPerMillionUUsd["out_tok"] ?: return null
     val price = text.takeIf(::isDigits)?.toLongOrNull()?.takeIf { it > 0 } ?: return null
     return when (row.pricing.pricingPolicy) {

@@ -9,7 +9,8 @@ import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.RequestBody
+import okio.BufferedSink
 import okhttp3.Response
 import java.io.IOException
 import java.io.InputStream
@@ -40,7 +41,25 @@ class OkHttpTransport(client: OkHttpClient = defaultClient) : AIPayHttpTransport
     val builder = Request.Builder().url(request.url)
     for ((name, value) in request.headers) builder.header(name, value)
     // No media type on the body: the Content-Type header is sent exactly as given.
-    val body = request.body?.toRequestBody(null) ?: if (request.method == "POST") ByteArray(0).toRequestBody(null) else null
+    // OkHttp may repeat replayable POSTs on 408/503 or a lost connection. The SDK owns
+    // retry decisions (including the decision to leave an unknown outcome with the caller).
+    val bytes = request.body ?: if (request.method == "POST") ByteArray(0) else null
+    val body = bytes?.let {
+      object : RequestBody() {
+        override fun contentType() = null
+        override fun contentLength(): Long = it.size.toLong()
+        override fun isOneShot(): Boolean = true
+        override fun writeTo(sink: BufferedSink) {
+          // Limit the extra buffered copy of a large inline recording on smaller heaps.
+          var offset = 0
+          while (offset < it.size) {
+            val count = minOf(8192, it.size - offset)
+            sink.write(it, offset, count)
+            offset += count
+          }
+        }
+      }
+    }
     builder.method(request.method, body)
     val call = client.newCall(builder.build())
     val response =
